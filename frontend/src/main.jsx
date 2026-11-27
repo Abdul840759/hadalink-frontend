@@ -28,8 +28,6 @@ const machines = [
 ];
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api';
-const SITE_TURNSTILE_KEY = import.meta.env.VITE_TURNSTILE_SITE_KEY || '';
-const SITE_ACCESS_REQUIRED = import.meta.env.PROD || Boolean(SITE_TURNSTILE_KEY);
 
 function nigerianLocalNumber(value) {
   let digits = String(value || '').replace(/\D/g, '');
@@ -51,10 +49,8 @@ function NigerianPhoneField({ icon: Icon, label, value, onChange, trailing, requ
 async function authRequest(path, body, method = 'POST') {
   let response;
   try {
-    const accessToken = sessionStorage.getItem('hadalink-site-access');
     const headers = {
       ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
-      ...(accessToken ? { 'X-HadaLink-Site-Access': accessToken } : {}),
     };
     response = await fetch(`${API_BASE}${path}`, {
       method,
@@ -76,70 +72,6 @@ async function authRequest(path, body, method = 'POST') {
   }
   return payload;
 }
-
-function SiteAccessGate({ siteKey, state, theme, onVerified, onRetry }) {
-  const widgetRef = React.useRef(null);
-  const widgetIdRef = React.useRef(null);
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState('');
-  React.useEffect(() => {
-    if (state !== 'required' || !siteKey) return undefined;
-    let cancelled = false;
-    let script = document.querySelector('script[data-cloudflare-turnstile]');
-    const renderWidget = () => {
-      if (cancelled || !window.turnstile || !widgetRef.current) return;
-      widgetRef.current.replaceChildren();
-      widgetIdRef.current = window.turnstile.render(widgetRef.current, {
-        sitekey: siteKey,
-        action: 'site-access',
-        theme,
-        callback: async token => {
-          setBusy(true);
-          setMessage('');
-          try {
-            const response = await fetch(`${API_BASE}/auth/site-access/verify`, {
-              method: 'POST',
-              credentials: 'include',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ turnstileToken: token }),
-            });
-            const payload = await response.json().catch(() => ({}));
-            if (!response.ok || !payload.data?.accessToken) throw new Error(payload.error || 'Verification could not be completed.');
-            sessionStorage.setItem('hadalink-site-access', payload.data.accessToken);
-            onVerified();
-          } catch (error) {
-            setMessage(error.message || 'Verification could not be completed. Try again.');
-            if (widgetIdRef.current !== null) window.turnstile?.reset(widgetIdRef.current);
-          } finally { setBusy(false); }
-        },
-        'expired-callback': () => setMessage('The check expired. Please complete it again.'),
-        'error-callback': () => setMessage('Could not load the bot check. Check your connection and retry.'),
-      });
-    };
-    if (!script) {
-      script = document.createElement('script');
-      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-      script.async = true;
-      script.defer = true;
-      script.dataset.cloudflareTurnstile = 'true';
-      document.head.appendChild(script);
-    }
-    if (window.turnstile) renderWidget();
-    else script.addEventListener('load', renderWidget);
-    return () => {
-      cancelled = true;
-      script?.removeEventListener('load', renderWidget);
-      if (widgetIdRef.current !== null) window.turnstile?.remove(widgetIdRef.current);
-      widgetIdRef.current = null;
-    };
-  }, [state, siteKey, theme, onVerified]);
-
-  return <main className="site-access-screen"><section className="site-access-card">
-    <span className="site-access-brand"><img src="/hadalink-mark.png" alt=""/></span>
-    {state === 'checking' ? <><h1>Checking access</h1><p>Verifying this browser’s HadaLink access pass…</p></> : state === 'config-error' ? <><h1>Security check unavailable</h1><p>This production build did not receive HadaLink’s Turnstile site key. In Vercel, add <strong>VITE_TURNSTILE_SITE_KEY</strong> to the Production environment, then create a new deployment.</p><button className="button button-ghost" onClick={onRetry}>Check again</button></> : state === 'error' ? <><h1>Could not verify access</h1><p>We couldn’t reach the security service. Check your connection, then try again.</p><button className="button button-primary" onClick={onRetry}>Try again</button></> : <><span className="site-access-eyebrow">HADALINK SECURITY</span><h1>Verify you’re human</h1><p>Complete this quick security check to continue to HadaLink.</p><div className="site-access-widget" ref={widgetRef}/>{busy&&<span className="site-access-status" role="status">Checking your verification…</span>}{message&&<span className="site-access-status" role="status">{message}</span>}</>}
-  </section></main>;
-}
-
 
 function mapEquipmentRecord(record) {
   const status = ({ available: 'Available', paused: 'Paused', draft: 'Draft', booked: 'Booked' })[record.status] || 'Available';
@@ -462,14 +394,6 @@ function App() {
   const [bookingsError, setBookingsError] = useState('');
   const [editingMachine, setEditingMachine] = useState(null);
   const [currentUser, setCurrentUser] = useState(null);
-  const [siteAccess, setSiteAccess] = useState(() => SITE_ACCESS_REQUIRED ? 'checking' : 'passed');
-  const [siteAccessRetry, setSiteAccessRetry] = useState(0);
-  const markSiteAccessVerified = React.useCallback(() => setSiteAccess('passed'), []);
-  const retrySiteAccess = React.useCallback(() => {
-    sessionStorage.removeItem('hadalink-site-access');
-    setSiteAccess('checking');
-    setSiteAccessRetry(value => value + 1);
-  }, []);
   const [actionPinRequest, setActionPinRequest] = useState(null);
   const [onboardingRequired, setOnboardingRequired] = useState(null);
   const [signupRole, setSignupRole] = useState(() => ['Provider','Logistics'].includes(localStorage.getItem('hadalink-role')) ? localStorage.getItem('hadalink-role') : 'Farmer');
@@ -508,23 +432,7 @@ function App() {
     return new Promise(resolve => setActionPinRequest({ hasActionPin: currentUser?.hasActionPin === true, role: currentUser?.role, email: currentUser?.email, action, resolve }));
   }
   React.useEffect(() => {
-    if (!SITE_ACCESS_REQUIRED) { setSiteAccess('passed'); return undefined; }
-    if (!SITE_TURNSTILE_KEY) { setSiteAccess('config-error'); return undefined; }
-    const accessToken = sessionStorage.getItem('hadalink-site-access');
-    if (!accessToken) { setSiteAccess('required'); return undefined; }
-    let active = true;
-    fetch(`${API_BASE}/auth/site-access/status`, {
-      credentials: 'include',
-      headers: { 'X-HadaLink-Site-Access': accessToken },
-    }).then(response => {
-      if (!active) return;
-      if (response.ok) setSiteAccess('passed');
-      else { sessionStorage.removeItem('hadalink-site-access'); setSiteAccess('required'); }
-    }).catch(() => { if (active) setSiteAccess('error'); });
-    return () => { active = false; };
-  }, [siteAccessRetry]);
-  React.useEffect(() => {
-    if (siteAccess !== 'passed' || publicPages.includes(page) || currentUser || authBootstrapInFlight.current) return undefined;
+    if (publicPages.includes(page) || currentUser || authBootstrapInFlight.current) return undefined;
     authBootstrapInFlight.current = true;
     authRequest('/auth/me', undefined, 'GET')
       .then(({ data }) => {
@@ -550,7 +458,7 @@ function App() {
       })
       .finally(() => { authBootstrapInFlight.current = false; });
     return undefined;
-  }, [page, currentUser, siteAccess]);
+  }, [page, currentUser]);
   React.useEffect(() => {
     if (!currentUser) return;
     if (currentUser.role === 'logistics') return;
@@ -727,7 +635,6 @@ function App() {
     document.addEventListener('keydown', closeOnEscape);
     return () => document.removeEventListener('keydown', closeOnEscape);
   }, [notificationsOpen]);
-  if (SITE_ACCESS_REQUIRED && siteAccess !== 'passed') return <SiteAccessGate siteKey={SITE_TURNSTILE_KEY} state={siteAccess} theme={theme} onVerified={markSiteAccessVerified} onRetry={retrySiteAccess}/>;
   if (['login','register','forgot'].includes(page)) return <AuthPage page={page} go={go} initialRole={signupRole} theme={theme} toggleTheme={toggleTheme}/>;
   if(page==='landing') return <Landing go={go} theme={theme} toggleTheme={toggleTheme}/>
   if(page==='About') return <AboutPage go={go} theme={theme} toggleTheme={toggleTheme}/>
@@ -884,16 +791,11 @@ function AuthPage({ page, go, initialRole = 'Farmer', theme, toggleTheme }) {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [code, setCode] = useState('');
   const [clipboardNotice, setClipboardNotice] = useState('');
-  const [turnstileToken, setTurnstileToken] = useState('');
   const [stage, setStage] = useState('details');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const googleButtonRef = React.useRef(null);
   const googleCallbackRef = React.useRef(null);
-  const turnstileRef = React.useRef(null);
-  const turnstileWidgetRef = React.useRef(null);
-  // The site-wide access check already passed; don't challenge the same visitor twice on auth forms.
-  const turnstileSiteKey = null;
   const register = page === 'register';
   const forgot = page === 'forgot';
   const verificationStage = register && stage === 'verify';
@@ -906,76 +808,31 @@ function AuthPage({ page, go, initialRole = 'Farmer', theme, toggleTheme }) {
 
   const completeSignIn = (accountRole = register ? role : initialRole) => go('Dashboard', accountRole);
 
-  React.useEffect(() => {
-    if (!turnstileSiteKey || !turnstileRef.current) return undefined;
-    let cancelled = false;
-    let widgetId;
-    const renderWidget = () => {
-      if (cancelled || !window.turnstile || !turnstileRef.current) return;
-      turnstileRef.current.replaceChildren();
-      widgetId = window.turnstile.render(turnstileRef.current, {
-        sitekey: turnstileSiteKey,
-        action: 'auth',
-        theme: theme === 'dark' ? 'dark' : 'light',
-        callback: token => setTurnstileToken(token),
-        'expired-callback': () => setTurnstileToken(''),
-        'error-callback': () => setTurnstileToken(''),
-      });
-      turnstileWidgetRef.current = widgetId;
-    };
-    let script = document.querySelector('script[data-cloudflare-turnstile]');
-    if (!script) {
-      script = document.createElement('script');
-      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-      script.async = true;
-      script.defer = true;
-      script.dataset.cloudflareTurnstile = 'true';
-      document.head.appendChild(script);
-    }
-    if (window.turnstile) renderWidget();
-    else script.addEventListener('load', renderWidget);
-    return () => {
-      cancelled = true;
-      script?.removeEventListener('load', renderWidget);
-      if (widgetId !== undefined) window.turnstile?.remove(widgetId);
-      turnstileWidgetRef.current = null;
-      setTurnstileToken('');
-    };
-  }, [turnstileSiteKey, page, verificationStage, resetStage, theme]);
-
   async function submitAccount(event) {
     event.preventDefault();
     setBusy(true);
     setError('');
     try {
-      if (turnstileSiteKey && !turnstileToken) throw new Error('Complete the security check first.');
-      const security = turnstileSiteKey ? { turnstileToken } : {};
       if (register && !verificationStage) {
         if (password !== confirmPassword) throw new Error('Your passwords do not match.');
-        await authRequest('/auth/register', { name, email, password, role: role.toLowerCase(), ...security });
-        setTurnstileToken('');
-        setStage('verify');
+        await authRequest('/auth/register', { name, email, password, role: role.toLowerCase() });
+          setStage('verify');
       } else if (verificationStage) {
-        await authRequest('/auth/verify-email', { email, code, ...security });
+        await authRequest('/auth/verify-email', { email, code });
         completeSignIn();
       } else if (forgot && !resetStage) {
-        await authRequest('/auth/forgot-password', { email, ...security });
-        setTurnstileToken('');
-        setStage('reset');
+        await authRequest('/auth/forgot-password', { email });
+          setStage('reset');
       } else if (resetStage) {
-        await authRequest('/auth/reset-password', { email, code, password, ...security });
+        await authRequest('/auth/reset-password', { email, code, password });
         go('login');
       } else {
-        const {data} = await authRequest('/auth/login', { email, password, ...security });
+        const {data} = await authRequest('/auth/login', { email, password });
         completeSignIn(data?.user?.role === 'logistics' ? 'Logistics' : data?.user?.role === 'provider' ? 'Provider' : 'Farmer');
       }
     } catch (requestError) {
       setError(requestError.message);
     } finally {
-      if (turnstileSiteKey) {
-        setTurnstileToken('');
-        if (turnstileWidgetRef.current !== null) window.turnstile?.reset(turnstileWidgetRef.current);
-      }
       setBusy(false);
     }
   }
@@ -988,16 +845,11 @@ function AuthPage({ page, go, initialRole = 'Farmer', theme, toggleTheme }) {
     setBusy(true);
     setError('');
     try {
-      if (turnstileSiteKey && !turnstileToken) throw new Error('Complete the security check first.');
-      await authRequest('/auth/google', { credential, role: role.toLowerCase(), ...(turnstileSiteKey ? { turnstileToken } : {}) });
+      await authRequest('/auth/google', { credential, role: role.toLowerCase() });
       completeSignIn();
     } catch (requestError) {
       setError(requestError.message);
     } finally {
-      if (turnstileSiteKey) {
-        setTurnstileToken('');
-        if (turnstileWidgetRef.current !== null) window.turnstile?.reset(turnstileWidgetRef.current);
-      }
       setBusy(false);
     }
   }
@@ -1049,19 +901,11 @@ function AuthPage({ page, go, initialRole = 'Farmer', theme, toggleTheme }) {
     setBusy(true);
     setError('');
     try {
-      if (turnstileSiteKey && !turnstileToken) throw new Error('Complete the security check first.');
-      const security = turnstileSiteKey ? { turnstileToken } : {};
-      if (register) await authRequest('/auth/register', { name, email, password, role: role.toLowerCase(), ...security });
-      else await authRequest('/auth/forgot-password', { email, ...security });
-      setTurnstileToken('');
-      if (turnstileWidgetRef.current !== null) window.turnstile?.reset(turnstileWidgetRef.current);
+      if (register) await authRequest('/auth/register', { name, email, password, role: role.toLowerCase() });
+      else await authRequest('/auth/forgot-password', { email });
     } catch (requestError) {
       setError(requestError.message);
     } finally {
-      if (turnstileSiteKey) {
-        setTurnstileToken('');
-        if (turnstileWidgetRef.current !== null) window.turnstile?.reset(turnstileWidgetRef.current);
-      }
       setBusy(false);
     }
   }
@@ -1092,7 +936,6 @@ function AuthPage({ page, go, initialRole = 'Farmer', theme, toggleTheme }) {
       </>
     )}
     {register && !verificationStage && <Field icon={LockKeyhole} label="CONFIRM PASSWORD" type="password" autoComplete="new-password" placeholder="Confirm your password" value={confirmPassword} onChange={event => setConfirmPassword(event.target.value)} required minLength={12} maxLength={72} />}
-    {turnstileSiteKey&&<div className="turnstile-wrap"><div ref={turnstileRef}/><small>Protected by Cloudflare Turnstile.</small></div>}
     {page === 'login' && <div className="auth-options"><label className="remember"><input type="checkbox" /> Remember me</label><button type="button" className="text-link" onClick={() => { setStage('email'); setError(''); go('forgot'); }}>Forgot password?</button></div>}
     {error && <div className="auth-error" role="alert">{error}</div>}
     <button className={`button ${page === 'login' ? 'button-harvest' : 'button-auth'} auth-submit`} type="submit" disabled={busy}>{busy ? 'Please wait…' : verificationStage ? 'Verify email' : resetStage ? 'Update password' : forgot ? 'Send reset code' : register ? 'Create account' : 'Log in'} {!busy && <ArrowRight size={17} />}</button>

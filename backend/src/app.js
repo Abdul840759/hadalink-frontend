@@ -8,7 +8,6 @@ import bookingsRouter from './routes/bookings.js';
 import healthRouter from './routes/health.js';
 import transportRouter from './routes/transport.js';
 import paymentsRouter, { handlePaystackWebhook } from './routes/payments.js';
-import requireSiteAccess from './middleware/siteAccess.js';
 
 const app = express();
 // Render terminates TLS and forwards requests through one trusted proxy.
@@ -26,12 +25,10 @@ app.use(cors({
     return callback(new Error('This origin is not allowed by the API.'));
   },
 }));
-// Paystack signs the original bytes; this endpoint must run before JSON parsing
-// and the browser-only site-access gate.
+// Paystack signs the original bytes; this endpoint must run before JSON parsing.
 app.post('/api/webhooks/paystack', express.raw({ type: 'application/json', limit: '256kb' }), handlePaystackWebhook);
 app.use(express.json({ limit: '1mb' }));
 app.use(cookieParser());
-app.use('/api', requireSiteAccess);
 
 app.get('/api', (_request, response) => {
   response.json({ name: 'HadaLink API', status: 'running' });

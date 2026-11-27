@@ -5,17 +5,14 @@ import { rateLimit } from 'express-rate-limit';
 import { Router } from 'express';
 import { EmailCode, Session, User } from '../models/index.js';
 import requireAuth from '../middleware/requireAuth.js';
-import requireTurnstile from '../middleware/requireTurnstile.js';
 import { sendEmailCode } from '../services/email.js';
 import { createSession, destroySession, publicUser } from '../services/sessions.js';
 import { actionPinLimiter, checkActionPin } from '../middleware/requireActionPin.js';
-import { issueSiteAccessToken } from '../middleware/siteAccess.js';
 
 const router = Router();
 const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: 'draft-8', legacyHeaders: false });
 const codeLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: 'draft-8', legacyHeaders: false });
 const actionPinCodeLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: 'draft-8', legacyHeaders: false });
-const siteAccessLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: 'draft-8', legacyHeaders: false });
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const normalizeEmail = value => String(value || '').trim().toLowerCase();
 const commonPasswords = new Set(['password1234', 'password12345', 'qwerty123456', '123456789012', 'letmein12345', 'welcome12345']);
@@ -67,7 +64,7 @@ async function sendCode({ email, name, purpose, pendingName, pendingRole, pendin
   }
 }
 
-router.post('/register', codeLimiter, requireTurnstile, async (request, response) => {
+router.post('/register', codeLimiter, async (request, response) => {
   const name = String(request.body.name || '').trim();
   const email = normalizeEmail(request.body.email);
   const password = request.body.password;
@@ -83,7 +80,7 @@ router.post('/register', codeLimiter, requireTurnstile, async (request, response
   return response.status(202).json({ message: 'A verification code has been sent to your email.' });
 });
 
-router.post('/verify-email', authLimiter, requireTurnstile, async (request, response) => {
+router.post('/verify-email', authLimiter, async (request, response) => {
   const email = normalizeEmail(request.body.email);
   const code = String(request.body.code || '').trim();
   if (!emailPattern.test(email) || !/^\d{6}$/.test(code)) return response.status(400).json({ error: 'Enter the email and six-digit code.' });
@@ -115,7 +112,7 @@ router.post('/verify-email', authLimiter, requireTurnstile, async (request, resp
   return response.status(201).json({ data: { user: publicUser(user) } });
 });
 
-router.post('/login', authLimiter, requireTurnstile, async (request, response) => {
+router.post('/login', authLimiter, async (request, response) => {
   const email = normalizeEmail(request.body.email);
   const password = request.body.password;
   if (!emailPattern.test(email) || typeof password !== 'string') return response.status(400).json({ error: 'Enter a valid email and password.' });
@@ -130,7 +127,7 @@ router.post('/login', authLimiter, requireTurnstile, async (request, response) =
   return response.json({ data: { user: publicUser(user) } });
 });
 
-router.post('/forgot-password', codeLimiter, requireTurnstile, async (request, response) => {
+router.post('/forgot-password', codeLimiter, async (request, response) => {
   const email = normalizeEmail(request.body.email);
   if (!emailPattern.test(email)) return response.status(400).json({ error: 'Enter a valid email address.' });
 
@@ -139,7 +136,7 @@ router.post('/forgot-password', codeLimiter, requireTurnstile, async (request, r
   return response.json({ message: 'If an account uses that email, a reset code has been sent.' });
 });
 
-router.post('/reset-password', authLimiter, requireTurnstile, async (request, response) => {
+router.post('/reset-password', authLimiter, async (request, response) => {
   const email = normalizeEmail(request.body.email);
   const code = String(request.body.code || '').trim();
   const password = request.body.password;
@@ -168,7 +165,7 @@ router.post('/reset-password', authLimiter, requireTurnstile, async (request, re
   return response.json({ message: 'Password updated. You can now sign in.' });
 });
 
-router.post('/google', authLimiter, requireTurnstile, async (request, response) => {
+router.post('/google', authLimiter, async (request, response) => {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   if (!clientId) return response.status(503).json({ error: 'Google sign-in is not configured.' });
   const credential = request.body.credential;
@@ -216,34 +213,6 @@ router.post('/google', authLimiter, requireTurnstile, async (request, response) 
 });
 
 router.get('/me', requireAuth, (request, response) => response.json({ data: { user: publicUser(request.user) } }));
-
-router.get('/site-access/status', (_request, response) => response.json({ data: { valid: true } }));
-
-router.post('/site-access/verify', siteAccessLimiter, async (request, response) => {
-  const secret = process.env.TURNSTILE_SECRET_KEY;
-  const token = String(request.body?.turnstileToken || '').trim();
-  if (!secret) return response.status(503).json({ error: 'Site security verification is not configured yet.' });
-  if (!token || token.length > 2048) return response.status(400).json({ error: 'Complete the bot check and try again.' });
-
-  const allowedHosts = new Set((process.env.FRONTEND_ORIGIN || '')
-    .split(',').map(origin => { try { return new URL(origin.trim()).hostname; } catch { return ''; } }).filter(Boolean));
-  try {
-    const verification = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ secret, response: token }),
-      signal: AbortSignal.timeout(5000),
-    });
-    const result = await verification.json();
-    if (!verification.ok || result.success !== true || result.action !== 'site-access' || !allowedHosts.has(result.hostname)) {
-      return response.status(400).json({ error: 'The bot check expired or could not be verified. Please try again.' });
-    }
-    return response.json({ data: { accessToken: issueSiteAccessToken() } });
-  } catch (error) {
-    console.error('[turnstile] Site access verification unavailable:', error.message);
-    return response.status(503).json({ error: 'Bot verification is temporarily unavailable. Please try again.' });
-  }
-});
 
 router.patch('/theme', requireAuth, async (request, response) => {
   const themePreference = request.body?.themePreference;
